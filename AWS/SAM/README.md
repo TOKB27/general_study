@@ -122,3 +122,104 @@ sam deploy --guided
 完全なワンクリックでのSAMエクスポート機能はAWSコンソールには備わっていないため、APIのルーティング定義（OpenAPI）をエクスポートし、それをベースにSAMテンプレートを記述・整理していくのが一般的なアプローチとなります。
 
 この流れは、既存のAPI GatewayとLambdaを「コードとして再構成し、Git管理可能な形に変換する」ための実務上の標準的な進め方です。
+
+---
+
+### 6. develop環境とprod環境の管理・デプロイ
+
+#### `template.yaml` と `samconfig.toml` の役割
+
+* **`template.yaml`**: Lambda、API Gateway、IAMロールなど、AWSに作成するリソースとその構成を定義します。環境変数やIAM権限もここで宣言します。
+* **`samconfig.toml`**: `sam build` や `sam deploy` で使うSAM CLIの設定を保存します。リージョン、CloudFormationスタック名、デプロイ用S3設定、テンプレートのParameterに渡す環境別の値などを記載します。AWSリソースそのものを定義するファイルではありません。
+
+#### 同じテンプレートを使う理由
+
+developとprodでテンプレートを複製すると、片方だけ修正されて構成に差が生じる「環境ドリフト」が起きやすくなります。原則として、**同じ `template.yaml` とアプリケーションコードを使い、環境差分はParameterや環境別設定で切り替えます**。
+
+これにより、developで検証した同じ変更をprodへ昇格でき、環境ごとのコード差分や手作業による設定漏れを抑えられます。CloudFormationスタックは `myapp-dev` と `myapp-prod` のように分け、可能であればAWSアカウントも分離します。
+
+例として、テンプレートに環境名とParameter Storeのパラメーター名を渡すParameterを定義できます。以下は既存テンプレートに追加する部分の抜粋です。
+
+```yaml
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues:
+      - dev
+      - prod
+  NotificationEmailParameterName:
+    Type: String
+
+Resources:
+  HelloApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Environment:
+        Variables:
+          APP_ENV: !Ref Environment
+          NOTIFICATION_EMAIL_PARAMETER_NAME: !Ref NotificationEmailParameterName
+```
+
+`samconfig.toml`には、環境ごとのデプロイ先とParameter値を設定します。ここには秘密の値ではなく、Parameter Storeの名前やSecrets ManagerのARNを指定します。
+
+```toml
+version = 0.1
+
+[default.global.parameters]
+region = "ap-northeast-1"
+
+[dev.deploy.parameters]
+stack_name = "myapp-dev"
+resolve_s3 = true
+s3_prefix = "myapp-dev"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+parameter_overrides = "Environment=\"dev\" NotificationEmailParameterName=\"/myapp/dev/notification-email\""
+
+[prod.deploy.parameters]
+stack_name = "myapp-prod"
+resolve_s3 = true
+s3_prefix = "myapp-prod"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+parameter_overrides = "Environment=\"prod\" NotificationEmailParameterName=\"/myapp/prod/notification-email\""
+```
+
+環境を指定してデプロイします。
+
+```bash
+sam deploy --config-env dev
+sam deploy --config-env prod
+```
+
+#### 機密情報をGit管理しない
+
+チーム共有する `template.yaml` や `samconfig.toml` に、パスワード、APIキー、SMTP認証情報などの**機密情報そのものを記載しない**でください。これらはSecrets Manager、またはSSM Parameter Storeの`SecureString`に保存します。Lambdaの環境変数には値そのものではなく、SecretのARNやParameter名を設定し、Lambda実行時にAWS SDKから取得します。Lambdaの実行ロールには、対象のSecretまたはParameterだけを読み取れる最小権限を付与してください。取得した値をログに出さず、必要に応じてLambda実行環境内でキャッシュします。
+
+通知先メールアドレスのような設定値は、必ずしもSecrets Managerに入れる必要はありません。公開しても問題のない設定なら環境変数、環境別に集中管理したい値ならSSM Parameter Storeの`String`が候補です。個人情報として扱う場合は、保存先に加えてアクセス権限やログへの出力も確認します。
+
+| 観点 | SSM Parameter Store | AWS Secrets Manager |
+|---|---|---|
+| 主な用途 | 環境設定、接続先、通知先など | パスワード、APIキー、認証情報などの秘密 |
+| 暗号化 | `SecureString`を利用可能 | 保存されたシークレットを暗号化 |
+| ローテーション | 値の更新は可能。自動ローテーションは主目的ではない | 自動ローテーション機能があり、対応するサービスと連携しやすい |
+| コストの目安 | StandardパラメーターはStandard throughputで追加料金なし。Advancedは保存数やAPI利用に応じて課金 | シークレットの保存数とAPI利用に応じて課金 |
+
+料金はリージョンや利用形態によって異なります。最新の料金は[Parameter Storeの料金](https://aws.amazon.com/systems-manager/pricing/#Parameter_Store)と[Secrets Managerの料金](https://aws.amazon.com/secrets-manager/pricing/)を確認してください。暗号化にカスタマー管理KMSキーを使う場合は、KMSの料金も別途確認します。
+
+#### GitHub Actionsでのデプロイ
+
+チーム運用では、GitHub Actionsで`sam validate --lint`、ビルド、テストを実行し、developへのマージでdevへデプロイ、prodへのデプロイは承認後に行う構成が一般的です。GitHub ActionsからAWSへの認証にはOIDCを使い、長期利用するAWSアクセスキーをGitHubに保存しないようにします。
+
+なお、このリポジトリのルート`.gitignore`では`samconfig.toml`を無視しています。環境別のスタック名やParameter名など、機密情報を含まない設定をチーム共有する場合は、追跡対象にできるよう`.gitignore`を見直してください。`.aws-sam/`はビルド生成物なので、引き続きGit管理対象外にします。
+
+このデモの[`template.yaml`](demo/template.yaml)では`APP_ENV: dev`が固定され、`FunctionName: HelloApiFunction`も固定されています。環境を分ける際は`APP_ENV`を上記のようにParameter化し、FunctionNameは省略してスタックごとにSAMが生成する名前を使うか、環境名を含む一意な名前にします。
+
+#### 今後の作業手順
+
+1. **環境変数を棚卸しする**: Lambda関数ごとに値を確認し、通常設定・個人情報・認証情報などに分類して、不要な値を特定します。
+2. **保存先を決める**: 通常設定は環境変数またはParameter Storeの`String`、暗号化して扱う値は`SecureString`、自動ローテーションが必要な認証情報はSecrets Managerを候補にします。
+3. **環境ごとに値を登録する**: dev/prodそれぞれのAWS環境にParameterやSecretを作成します。値そのものはGitやチケット、ログに記載しません。
+4. **テンプレートとアプリを更新する**: `template.yaml`にはParameter名やSecret ARNを渡す設定と、対象だけを読める最小権限を定義します。
+5. **デプロイ設定を更新する**: `samconfig.toml`に環境別のスタック名やParameter名・Secret ARNを設定します。値そのものは記載しません。
+6. **devで検証してからprodへ反映する**: `sam validate --lint`、ビルド、テストを実行し、devで動作確認した同じ変更を承認後にprodへデプロイします。問題ないことを確認してから、Lambdaに残っている旧環境変数を削除します。
